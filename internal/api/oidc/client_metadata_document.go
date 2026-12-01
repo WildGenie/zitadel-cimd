@@ -60,6 +60,13 @@ const (
 // clientIDMetadataDocumentEnabled reports whether the client_id should be resolved as a
 // Client ID Metadata Document: the instance security settings must enable it and the client_id
 // must look like a CIMD URL.
+// ClientIDMetadataDocumentEnabled reports whether clientID is resolved as a Client ID
+// Metadata Document client on this instance. Such clients have no stored application or
+// project, so project permission checks do not apply to them.
+func ClientIDMetadataDocumentEnabled(ctx context.Context, clientID string) bool {
+	return clientIDMetadataDocumentEnabled(ctx, clientID)
+}
+
 func clientIDMetadataDocumentEnabled(ctx context.Context, clientID string) bool {
 	return authz.GetInstance(ctx).EnableClientIDMetadataDocument() && looksLikeClientIDMetadataURL(clientID)
 }

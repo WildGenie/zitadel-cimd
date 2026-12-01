@@ -123,6 +123,11 @@ func promptToPb(p domain.Prompt) oidc_pb.Prompt {
 }
 
 func (s *Server) checkPermission(ctx context.Context, clientID string, userID string) error {
+	// Client ID Metadata Document clients have no project, so there is no project
+	// membership or role to check (same rule as createAuthRequestScopeAndAudience).
+	if oidc.ClientIDMetadataDocumentEnabled(ctx, clientID) {
+		return nil
+	}
 	permission, err := s.query.CheckProjectPermissionByClientID(ctx, clientID, userID)
 	if err != nil {
 		return err
