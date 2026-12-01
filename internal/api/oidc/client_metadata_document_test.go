@@ -313,11 +313,72 @@ func TestClientIDMetadataResolver_ResolveClient(t *testing.T) {
 		assertInvalidClient(t, err)
 	})
 
-	t.Run("jwks is rejected", func(t *testing.T) {
+	t.Run("jwks_uri without private_key_jwt is rejected", func(t *testing.T) {
 		server := newMetadataServer(t, http.StatusOK, "", func(clientID string) clientRegistrationRequest {
 			return clientRegistrationRequest{
 				RedirectURIs: []string{clientID + "/callback"},
-				JWKsURI:      "https://app.example.com/jwks",
+				JWKsURI:      clientID + "/jwks.json",
+			}
+		})
+		resolver := newTestResolver(server.Client(), noop.NewCache[clientIDMetadataCacheIndex, string, *clientIDMetadataCacheEntry]())
+
+		_, err := resolver.ResolveClient(ctx, "instance", server.URL)
+		assertInvalidClient(t, err)
+	})
+
+	t.Run("inline jwks is rejected", func(t *testing.T) {
+		server := newMetadataServer(t, http.StatusOK, "", func(clientID string) clientRegistrationRequest {
+			return clientRegistrationRequest{
+				RedirectURIs:            []string{clientID + "/callback"},
+				TokenEndpointAuthMethod: "private_key_jwt",
+				JWKs:                    []byte(`{"keys":[]}`),
+			}
+		})
+		resolver := newTestResolver(server.Client(), noop.NewCache[clientIDMetadataCacheIndex, string, *clientIDMetadataCacheEntry]())
+
+		_, err := resolver.ResolveClient(ctx, "instance", server.URL)
+		assertInvalidClient(t, err)
+	})
+
+	t.Run("private_key_jwt with same-origin jwks_uri is accepted", func(t *testing.T) {
+		// ChatGPT publishes private_key_jwt with jwks_uri https://chatgpt.com/oauth/jwks.json.
+		server := newMetadataServer(t, http.StatusOK, "", func(clientID string) clientRegistrationRequest {
+			return clientRegistrationRequest{
+				RedirectURIs:            []string{clientID + "/connector/oauth/x"},
+				GrantTypes:              []string{"authorization_code", "refresh_token"},
+				ResponseTypes:           []string{"code"},
+				TokenEndpointAuthMethod: "private_key_jwt",
+				JWKsURI:                 clientID + "/oauth/jwks.json",
+			}
+		})
+		resolver := newTestResolver(server.Client(), noop.NewCache[clientIDMetadataCacheIndex, string, *clientIDMetadataCacheEntry]())
+
+		client, err := resolver.ResolveClient(ctx, "instance", server.URL)
+		require.NoError(t, err)
+		assert.Equal(t, domain.OIDCAuthMethodTypePrivateKeyJWT, client.AuthMethodType)
+		assert.Equal(t, server.URL+"/oauth/jwks.json", client.JWKSURI)
+		assert.Equal(t, domain.OIDCApplicationTypeWeb, client.ApplicationType)
+	})
+
+	t.Run("private_key_jwt with cross-origin jwks_uri is rejected", func(t *testing.T) {
+		server := newMetadataServer(t, http.StatusOK, "", func(clientID string) clientRegistrationRequest {
+			return clientRegistrationRequest{
+				RedirectURIs:            []string{clientID + "/callback"},
+				TokenEndpointAuthMethod: "private_key_jwt",
+				JWKsURI:                 "https://evil.example/jwks.json",
+			}
+		})
+		resolver := newTestResolver(server.Client(), noop.NewCache[clientIDMetadataCacheIndex, string, *clientIDMetadataCacheEntry]())
+
+		_, err := resolver.ResolveClient(ctx, "instance", server.URL)
+		assertInvalidClient(t, err)
+	})
+
+	t.Run("private_key_jwt without jwks_uri is rejected", func(t *testing.T) {
+		server := newMetadataServer(t, http.StatusOK, "", func(clientID string) clientRegistrationRequest {
+			return clientRegistrationRequest{
+				RedirectURIs:            []string{clientID + "/callback"},
+				TokenEndpointAuthMethod: "private_key_jwt",
 			}
 		})
 		resolver := newTestResolver(server.Client(), noop.NewCache[clientIDMetadataCacheIndex, string, *clientIDMetadataCacheEntry]())
@@ -549,4 +610,13 @@ func assertInvalidClient(t *testing.T, err error) {
 	var oidcErr *oidc.Error
 	require.ErrorAs(t, err, &oidcErr)
 	assert.Equal(t, oidc.InvalidClient, oidcErr.ErrorType)
+}
+
+func TestCIMDAssertionAudienceOK(t *testing.T) {
+	issuer := "https://id.example.com"
+	assert.True(t, cimdAssertionAudienceOK([]string{issuer}, issuer))
+	assert.True(t, cimdAssertionAudienceOK([]string{issuer + "/"}, issuer+"/"))
+	assert.True(t, cimdAssertionAudienceOK([]string{issuer + "/oauth/v2/token"}, issuer))
+	assert.False(t, cimdAssertionAudienceOK([]string{"https://other.example.com"}, issuer))
+	assert.False(t, cimdAssertionAudienceOK(nil, issuer))
 }

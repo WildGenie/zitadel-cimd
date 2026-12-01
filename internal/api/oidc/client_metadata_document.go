@@ -279,14 +279,34 @@ func (r *clientIDMetadataResolver) fetchAndValidate(ctx context.Context, clientI
 // unsupported grant, response and application types; the origin match restricts the redirect
 // URIs to the client_id origin.
 func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientID string, clientURL *url.URL, doc *clientRegistrationRequest) (*query.OIDCClient, error) {
-	if doc.JWKsURI != "" || len(doc.JWKs) > 0 {
-		return nil, r.invalidClient(ctx, nil, "jwks and jwks_uri are not supported for client id metadata documents")
+	// Inline keys are not accepted: a key set must be served from the client_id origin, so it
+	// carries the same trust anchor as the document itself.
+	if len(doc.JWKs) > 0 {
+		return nil, r.invalidClient(ctx, nil, "inline jwks are not supported for client id metadata documents")
 	}
-	// A document that declares a confidential auth method is rejected: a client_id that is a
-	// public URL cannot safely be associated with a client secret. An empty value defaults to
-	// the only supported method, none.
-	if doc.TokenEndpointAuthMethod != "" && doc.TokenEndpointAuthMethod != "none" {
-		return nil, r.invalidClient(ctx, nil, "only token_endpoint_auth_method none is supported for client id metadata documents")
+	// Supported auth methods: none (Claude, Codex, Claude Code) and private_key_jwt with a
+	// same-origin jwks_uri (ChatGPT publishes token_endpoint_auth_method private_key_jwt and
+	// jwks_uri https://chatgpt.com/oauth/jwks.json). A client secret is never accepted: a
+	// client_id that is a public URL cannot safely be associated with one. An empty value
+	// defaults to none.
+	authMethod := domain.OIDCAuthMethodTypeNone
+	jwksURI := ""
+	switch doc.TokenEndpointAuthMethod {
+	case "", "none":
+		if doc.JWKsURI != "" {
+			return nil, r.invalidClient(ctx, nil, "jwks_uri requires token_endpoint_auth_method private_key_jwt")
+		}
+	case "private_key_jwt":
+		if doc.JWKsURI == "" {
+			return nil, r.invalidClient(ctx, nil, "private_key_jwt requires a jwks_uri")
+		}
+		if !sameOrigin(clientURL, doc.JWKsURI) {
+			return nil, r.invalidClient(ctx, nil, "jwks_uri must share the client_id origin")
+		}
+		authMethod = domain.OIDCAuthMethodTypePrivateKeyJWT
+		jwksURI = strings.TrimSpace(doc.JWKsURI)
+	default:
+		return nil, r.invalidClient(ctx, nil, "only token_endpoint_auth_method none or private_key_jwt is supported for client id metadata documents")
 	}
 	// application_type is validated but its result is not used: a CIMD client is identified by
 	// an HTTPS URL and its redirect URIs are origin matched against it, so it is always treated
@@ -338,7 +358,6 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 	}
 	postLogoutRedirectURIs := originMatchedURIs(clientURL, doc.PostLogoutRedirectURIs)
 
-	authMethod := domain.OIDCAuthMethodTypeNone
 	if compliance := domain.GetOIDCV1Compliance(&applicationType, grantTypes, &authMethod, redirectURIs); compliance.NoneCompliant {
 		return nil, r.invalidClient(ctx, nil, "the client id metadata document is not compliant")
 	}
@@ -352,6 +371,7 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 		GrantTypes:      grantTypes,
 		ApplicationType: applicationType,
 		AuthMethodType:  authMethod,
+		JWKSURI:         jwksURI,
 		// PostLogoutRedirectURIs are origin matched as well so they cannot point off-origin.
 		PostLogoutRedirectURIs: postLogoutRedirectURIs,
 		IsDevMode:              false,

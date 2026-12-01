@@ -40,12 +40,15 @@ type OIDCClient struct {
 	ClockSkew                time.Duration              `json:"clock_skew,omitempty"`
 	AdditionalOrigins        []string                   `json:"additional_origins,omitempty"`
 	PublicKeys               map[string][]byte          `json:"public_keys,omitempty"`
-	ProjectID                string                     `json:"project_id,omitempty"`
-	ProjectRoleAssertion     bool                       `json:"project_role_assertion,omitempty"`
-	LoginVersion             domain.LoginVersion        `json:"login_version,omitempty"`
-	LoginBaseURI             *URL                       `json:"login_base_uri,omitempty"`
-	ProjectRoleKeys          []string                   `json:"project_role_keys,omitempty"`
-	Settings                 *OIDCSettings              `json:"settings,omitempty"`
+	// JWKSURI is set only for Client ID Metadata Document clients that authenticate with
+	// private_key_jwt (ChatGPT); their keys are fetched from this URL, never stored.
+	JWKSURI              string              `json:"jwks_uri,omitempty"`
+	ProjectID            string              `json:"project_id,omitempty"`
+	ProjectRoleAssertion bool                `json:"project_role_assertion,omitempty"`
+	LoginVersion         domain.LoginVersion `json:"login_version,omitempty"`
+	LoginBaseURI         *URL                `json:"login_base_uri,omitempty"`
+	ProjectRoleKeys      []string            `json:"project_role_keys,omitempty"`
+	Settings             *OIDCSettings       `json:"settings,omitempty"`
 }
 
 type URL url.URL

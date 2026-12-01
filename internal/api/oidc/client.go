@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"github.com/zitadel/oidc/v3/pkg/client/rp"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
 
@@ -208,8 +209,14 @@ func (s *Server) VerifyClient(ctx context.Context, r *op.Request[op.ClientCreden
 		if err != nil {
 			return nil, err
 		}
-		// CIMD clients are public (auth method none); there is no client secret or
-		// assertion to verify.
+		// CIMD clients never hold a secret. A document with auth method none is a public
+		// client; one with private_key_jwt (ChatGPT) must sign a client assertion with a key
+		// from its same-origin jwks_uri.
+		if client.AuthMethodType == domain.OIDCAuthMethodTypePrivateKeyJWT {
+			if err := s.verifyCIMDClientAssertion(ctx, client, r.Data.ClientAssertion); err != nil {
+				return nil, err
+			}
+		}
 		return ClientFromBusiness(client, s.defaultLoginURL, s.defaultLoginURLV2), nil
 	}
 	client, err := s.query.ActiveOIDCClientByID(ctx, clientID, assertion)
@@ -252,6 +259,54 @@ func (s *Server) verifyClientAssertion(ctx context.Context, client *query.OIDCCl
 		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
 	}
 	return nil
+}
+
+// verifyCIMDClientAssertion verifies a private_key_jwt client assertion of a Client ID Metadata
+// Document client. Unlike verifyClientAssertion the keys come from the document's jwks_uri,
+// fetched with the same SSRF-safe client as the document, and the audience may be either the
+// issuer or the token endpoint (RFC 7523 section 3 allows both; clients differ).
+func (s *Server) verifyCIMDClientAssertion(ctx context.Context, client *query.OIDCClient, assertion string) (err error) {
+	ctx, span := tracing.NewSpan(ctx)
+	defer func() { span.EndWithError(err) }()
+
+	if assertion == "" {
+		return oidc.ErrInvalidClient().WithDescription("empty client assertion")
+	}
+	if client.JWKSURI == "" || s.clientIDMetadataResolver == nil {
+		return oidc.ErrInvalidClient().WithDescription("no jwks_uri for client assertion")
+	}
+	request := new(oidc.JWTTokenRequest)
+	payload, err := oidc.ParseToken(assertion, request)
+	if err != nil {
+		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
+	}
+	if request.Issuer != client.ClientID || request.Subject != client.ClientID {
+		return oidc.ErrInvalidClient().WithDescription("assertion iss and sub must be the client_id")
+	}
+	if !cimdAssertionAudienceOK(request.Audience, op.IssuerFromContext(ctx)) {
+		return oidc.ErrInvalidClient().WithDescription("assertion audience must be the issuer or the token endpoint")
+	}
+	if err := oidc.CheckExpiration(request, client.ClockSkew); err != nil {
+		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
+	}
+	if err := oidc.CheckIssuedAt(request, time.Hour, client.ClockSkew); err != nil {
+		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
+	}
+	keySet := rp.NewRemoteKeySet(s.clientIDMetadataResolver.httpClient, client.JWKSURI)
+	if err := oidc.CheckSignature(ctx, assertion, payload, request, nil, keySet); err != nil {
+		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
+	}
+	return nil
+}
+
+// cimdAssertionAudienceOK accepts an assertion audience that names the issuer or its token
+// endpoint, ignoring a trailing slash.
+func cimdAssertionAudienceOK(audience []string, issuer string) bool {
+	issuer = strings.TrimSuffix(issuer, "/")
+	return slices.ContainsFunc(audience, func(aud string) bool {
+		aud = strings.TrimSuffix(aud, "/")
+		return aud == issuer || aud == issuer+"/oauth/v2/token"
+	})
 }
 
 func (s *Server) verifyClientSecret(ctx context.Context, client *query.OIDCClient, secret string) (err error) {
