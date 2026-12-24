@@ -293,7 +293,11 @@ func (s *Server) verifyCIMDClientAssertion(ctx context.Context, client *query.OI
 		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
 	}
 	keySet := rp.NewRemoteKeySet(s.clientIDMetadataResolver.httpClient, client.JWKSURI)
-	if err := oidc.CheckSignature(ctx, assertion, payload, request, nil, keySet); err != nil {
+	var signingAlgorithms []string
+	if client.JWKSURI == geminiJWKSURI {
+		signingAlgorithms = []string{"RS256"}
+	}
+	if err := oidc.CheckSignature(ctx, assertion, payload, request, signingAlgorithms, keySet); err != nil {
 		return oidc.ErrInvalidClient().WithParent(err).WithReturnParentToClient(authz.GetFeatures(ctx).DebugOIDCParentError).WithDescription("invalid assertion")
 	}
 	return nil

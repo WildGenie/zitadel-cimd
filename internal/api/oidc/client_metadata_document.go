@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -25,15 +26,12 @@ import (
 // Client ID Metadata Document (CIMD) support. A client_id that is an absolute HTTPS URL is
 // treated as a pointer to a document of client metadata (the same shape as an RFC 7591
 // registration request). The document is fetched, validated and the client is treated as an
-// ephemeral public client without any database entry.
+// ephemeral client without any database entry.
 //
-// The security anchor is the origin match: every redirect_uri must share the exact origin
-// (scheme, host, port) of the client_id URL, so a document can only authorize redirects back
-// to the host that serves it. CIMD clients are always public (token_endpoint_auth_method
-// none) and never run in dev mode, so no client secret is trusted and no redirect wildcards
-// are allowed. The document is fetched through the shared SSRF-safe HTTP client, whose
-// operator denylist blocks loopback, private, link-local and cloud-metadata addresses at dial
-// time.
+// Redirects and hosted keys are bound to the document origin, with explicit handling for
+// native loopback redirects and Google's fixed Gemini callback and key hosts. CIMD clients
+// never run in dev mode and do not use client secrets or redirect wildcards. The document is
+// fetched through the shared SSRF-safe HTTP client, which checks destinations at dial time.
 //
 // The fetch happens inline on the public, unauthenticated authorization endpoint, so it is
 // guarded against amplification: concurrent resolutions of the same client_id are collapsed
@@ -256,6 +254,9 @@ func (r *clientIDMetadataResolver) fetchAndValidate(ctx context.Context, clientI
 	defer func() {
 		_ = resp.Body.Close()
 	}()
+	if geminiClientID(clientID) != "" && (resp.Request == nil || resp.Request.URL.String() != clientID) {
+		return nil, 0, r.invalidClient(ctx, nil, "Gemini client metadata must be served from its published URL")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, r.invalidClient(ctx, nil, "client id metadata document could not be fetched")
 	}
@@ -280,14 +281,11 @@ func (r *clientIDMetadataResolver) fetchAndValidate(ctx context.Context, clientI
 	return client, cacheTTLFromResponse(resp.Header, clientIDMetadataMaxCacheTTL), nil
 }
 
-// documentToClient maps a validated metadata document to a synthetic public OIDC client.
-// CIMD clients are always public and identified by an HTTPS URL, so they are treated as web
-// clients without a project, secret or dev mode. The reused RFC 7591 mappers reject
-// unsupported grant, response and application types; the origin match restricts the redirect
-// URIs to the client_id origin.
+// documentToClient maps a validated metadata document to a synthetic OIDC client.
+// RFC 7591 conversion validates grant, response and application types before the client
+// is returned with its allowed redirects and authentication method.
 func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientID string, clientURL *url.URL, doc *clientRegistrationRequest) (*query.OIDCClient, error) {
-	// Inline keys are not accepted: a key set must be served from the client_id origin, so it
-	// carries the same trust anchor as the document itself.
+	// Only a published key set with a known binding to the client_id is accepted.
 	if len(doc.JWKs) > 0 {
 		return nil, r.invalidClient(ctx, nil, "inline jwks are not supported for client id metadata documents")
 	}
@@ -298,6 +296,8 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 	// defaults to none.
 	authMethod := domain.OIDCAuthMethodTypeNone
 	jwksURI := ""
+	googleID := geminiClientID(clientID)
+	googleKeys := strings.TrimSpace(doc.JWKsURI) == geminiJWKSURI
 	switch doc.TokenEndpointAuthMethod {
 	case "", "none":
 		if doc.JWKsURI != "" {
@@ -307,7 +307,11 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 		if doc.JWKsURI == "" {
 			return nil, r.invalidClient(ctx, nil, "private_key_jwt requires a jwks_uri")
 		}
-		if !sameOrigin(clientURL, doc.JWKsURI) {
+		if googleKeys {
+			if googleID == "" || doc.JWKsURI != geminiJWKSURI || doc.TokenEndpointAuthSigningAlg != "RS256" {
+				return nil, r.invalidClient(ctx, nil, "Google's key set requires a Gemini client document using RS256")
+			}
+		} else if !sameOrigin(clientURL, doc.JWKsURI) {
 			return nil, r.invalidClient(ctx, nil, "jwks_uri must share the client_id origin")
 		}
 		authMethod = domain.OIDCAuthMethodTypePrivateKeyJWT
@@ -315,10 +319,6 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 	default:
 		return nil, r.invalidClient(ctx, nil, "only token_endpoint_auth_method none or private_key_jwt is supported for client id metadata documents")
 	}
-	// application_type is validated but its result is not used: a CIMD client is identified by
-	// an HTTPS URL and its redirect URIs are origin matched against it, so it is always treated
-	// as a web client (a native document would in any case fail the origin match for its
-	// loopback or custom-scheme redirect URIs).
 	applicationType, regErr := registrationApplicationTypeToDomain(doc.ApplicationType, doc.RedirectURIs)
 	if regErr != nil {
 		return nil, r.invalidClient(ctx, regErr, regErr.ErrorDescription)
@@ -340,7 +340,8 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 		return nil, r.invalidClient(ctx, regErr, regErr.ErrorDescription)
 	}
 
-	// Web clients may only redirect to the client_id origin. Native clients (Codex CLI and
+	// Web redirects are same-origin unless the exact Gemini client, key and callback match.
+	// Native clients (Codex CLI and
 	// Claude Code publish documents with http://127.0.0.1 and http://localhost callbacks) may
 	// also use loopback redirect URIs, as RFC 8252 section 7.3 allows; the loopback port is
 	// matched loosely by the OIDC library for native clients. A remote site cannot receive a
@@ -357,7 +358,12 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 		applicationType = domain.OIDCApplicationTypeWeb
 	}
 	redirectURIs := originMatchedURIs(clientURL, doc.RedirectURIs)
-	if applicationType == domain.OIDCApplicationTypeNative {
+	if googleKeys {
+		if applicationType != domain.OIDCApplicationTypeWeb {
+			return nil, r.invalidClient(ctx, nil, "Gemini client metadata must describe a web client")
+		}
+		redirectURIs = geminiRedirectURIs(googleID, doc.RedirectURIs)
+	} else if applicationType == domain.OIDCApplicationTypeNative {
 		redirectURIs = append(redirectURIs, loopbackURIs(doc.RedirectURIs)...)
 	}
 	if len(redirectURIs) == 0 {
@@ -391,6 +397,37 @@ func (r *clientIDMetadataResolver) documentToClient(ctx context.Context, clientI
 			IdTokenLifetime:     r.idTokenLifetime,
 		},
 	}, nil
+}
+
+const geminiDocumentPrefix = "https://accountlinking.google.com/clientidmetadata/user_bound_provider/"
+const geminiJWKSURI = "https://www.gstatic.com/account-linking/.well-known/client-assertion-signature-verification-key.json"
+
+var geminiIDPattern = regexp.MustCompile(`^user_bound_custom-mcp-[A-Za-z0-9_-]+$`)
+
+// Google's metadata, signing keys and callbacks are hosted on distinct origins.
+// Compare full callback strings and bind their ID to the published document.
+func geminiClientID(clientID string) string {
+	id, ok := strings.CutPrefix(clientID, geminiDocumentPrefix)
+	if !ok || !geminiIDPattern.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+func geminiRedirectURIs(id string, uris []string) []string {
+	var matched []string
+	for _, raw := range uris {
+		for _, host := range []string{
+			"oauth-redirect.googleusercontent.com",
+			"oauth-redirect-sandbox.googleusercontent.com",
+			"oauth-redirect-test.googleusercontent.com",
+		} {
+			if raw == "https://"+host+"/r/"+id || raw == "https://"+host+"/a/"+id {
+				matched = append(matched, raw)
+			}
+		}
+	}
+	return matched
 }
 
 // invalidClient is the single funnel for every resolution failure. They are all reported to the

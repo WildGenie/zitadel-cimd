@@ -23,6 +23,7 @@ import (
 	"github.com/zitadel/zitadel/internal/cache/connector/noop"
 	"github.com/zitadel/zitadel/internal/denylist"
 	"github.com/zitadel/zitadel/internal/domain"
+	"github.com/zitadel/zitadel/internal/query"
 )
 
 func TestLooksLikeClientIDMetadataURL(t *testing.T) {
@@ -619,4 +620,54 @@ func TestCIMDAssertionAudienceOK(t *testing.T) {
 	assert.True(t, cimdAssertionAudienceOK([]string{issuer + "/oauth/v2/token"}, issuer))
 	assert.False(t, cimdAssertionAudienceOK([]string{"https://other.example.com"}, issuer))
 	assert.False(t, cimdAssertionAudienceOK(nil, issuer))
+}
+
+func TestGeminiClientMetadata(t *testing.T) {
+	ctx := authz.NewMockContext("instance", "org", "")
+	resolver := newTestResolver(http.DefaultClient, nil)
+	id := "user_bound_custom-mcp-9b0a7c-test"
+	clientID := geminiDocumentPrefix + id
+	redirect := "https://oauth-redirect.googleusercontent.com/r/" + id
+	sandbox := "https://oauth-redirect-sandbox.googleusercontent.com/r/" + id
+	test := "https://oauth-redirect-test.googleusercontent.com/a/" + id
+	parseAndResolve := func(t *testing.T, clientID string, doc clientRegistrationRequest) (*query.OIDCClient, error) {
+		t.Helper()
+		clientURL, err := url.Parse(clientID)
+		require.NoError(t, err)
+		return resolver.documentToClient(ctx, clientID, clientURL, &doc)
+	}
+	base := clientRegistrationRequest{
+		ApplicationType:             "web",
+		TokenEndpointAuthMethod:     "private_key_jwt",
+		TokenEndpointAuthSigningAlg: "RS256",
+		JWKsURI:                     geminiJWKSURI,
+		RedirectURIs:                []string{redirect, sandbox, test, "https://other.example/callback"},
+	}
+	client, err := parseAndResolve(t, clientID, base)
+	require.NoError(t, err)
+	assert.Equal(t, []string{redirect, sandbox, test}, client.RedirectURIs)
+	assert.Equal(t, geminiJWKSURI, client.JWKSURI)
+	assert.Equal(t, domain.OIDCAuthMethodTypePrivateKeyJWT, client.AuthMethodType)
+
+	for _, tc := range []struct {
+		name, clientID, key, alg, redirect string
+	}{
+		{"foreign metadata", "https://other.example/client.json", geminiJWKSURI, "RS256", redirect},
+		{"wrong Google document path", "https://accountlinking.google.com/unrelated/" + id, geminiJWKSURI, "RS256", redirect},
+		{"query on document", clientID + "?q=1", geminiJWKSURI, "RS256", redirect},
+		{"unbound callback identity", clientID, geminiJWKSURI, "RS256", redirect + "-other"},
+		{"query on callback", clientID, geminiJWKSURI, "RS256", redirect + "?from=other"},
+		{"unverified callback host", clientID, geminiJWKSURI, "RS256", "https://oauth-redirect.googleusercontent.com.example/r/" + id},
+		{"unrelated signing key", clientID, geminiJWKSURI + "?key=other", "RS256", redirect},
+		{"different algorithm", clientID, geminiJWKSURI, "ES256", redirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := base
+			doc.JWKsURI = tc.key
+			doc.TokenEndpointAuthSigningAlg = tc.alg
+			doc.RedirectURIs = []string{tc.redirect}
+			_, err := parseAndResolve(t, tc.clientID, doc)
+			require.Error(t, err)
+		})
+	}
 }

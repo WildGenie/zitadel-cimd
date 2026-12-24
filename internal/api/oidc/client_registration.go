@@ -254,15 +254,16 @@ func newRegistrationError(errorType, description string) *registrationError {
 // not persisted in this version. Members that imply unsupported behaviour (jwks/jwks_uri,
 // private_key_jwt) are rejected explicitly.
 type clientRegistrationRequest struct {
-	RedirectURIs            []string        `json:"redirect_uris,omitempty"`
-	ResponseTypes           []string        `json:"response_types,omitempty"`
-	GrantTypes              []string        `json:"grant_types,omitempty"`
-	ApplicationType         string          `json:"application_type,omitempty"`
-	ClientName              string          `json:"client_name,omitempty"`
-	TokenEndpointAuthMethod string          `json:"token_endpoint_auth_method,omitempty"`
-	PostLogoutRedirectURIs  []string        `json:"post_logout_redirect_uris,omitempty"`
-	JWKsURI                 string          `json:"jwks_uri,omitempty"`
-	JWKs                    json.RawMessage `json:"jwks,omitempty"`
+	RedirectURIs                []string        `json:"redirect_uris,omitempty"`
+	ResponseTypes               []string        `json:"response_types,omitempty"`
+	GrantTypes                  []string        `json:"grant_types,omitempty"`
+	ApplicationType             string          `json:"application_type,omitempty"`
+	ClientName                  string          `json:"client_name,omitempty"`
+	TokenEndpointAuthMethod     string          `json:"token_endpoint_auth_method,omitempty"`
+	TokenEndpointAuthSigningAlg string          `json:"token_endpoint_auth_signing_alg,omitempty"`
+	PostLogoutRedirectURIs      []string        `json:"post_logout_redirect_uris,omitempty"`
+	JWKsURI                     string          `json:"jwks_uri,omitempty"`
+	JWKs                        json.RawMessage `json:"jwks,omitempty"`
 }
 
 // clientRegistrationResponse is the client information response of a successful
